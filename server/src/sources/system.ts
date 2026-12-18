@@ -12,9 +12,16 @@
  * widget's whole refresh. The last good GPU read is kept (with stale=true past
  * STALE_MS) so a driver hiccup dims the widget instead of blanking it, matching
  * how quotes.ts and the weather cache behave.
+ *
+ * A failing probe is therefore never a reason to stop probing. nvidia-smi fails
+ * routinely while the display driver wakes up (three consecutive >timeout reads
+ * in a 15 s window used to disable the GPU row for the rest of the server's
+ * life), so failures widen the interval instead of ending it, and only a missing
+ * binary hides the row - also temporarily, since a driver install or a PATH fix
+ * must heal without a restart.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, type ExecFileException } from 'node:child_process';
 import os from 'node:os';
 
 export interface SystemPayload {
@@ -25,7 +32,7 @@ export interface SystemPayload {
   /** the busier of the two: one number for "is this machine working" */
   combinedPct: number | null;
   gpuName: string | null;
-  /** false once nvidia-smi proved unavailable; the widget then drops the GPU row */
+  /** false only while nvidia-smi itself is missing; the widget then drops the GPU row */
   gpuSupported: boolean;
   /** last successful sample of the sources that are expected to answer */
   sampledAt: number | null;
@@ -37,8 +44,14 @@ export interface SystemPayload {
 
 const SAMPLE_MS = 5_000; // widget cadence; also the CPU delta window
 const STALE_MS = 30_000; // one missed poll chain still looks live, two do not
-const GPU_TIMEOUT_MS = 3_000; // a hung nvidia-smi must not stall the sampler
-const GPU_GIVEUP_AFTER = 3; // consecutive failures that mean "no NVIDIA here", not "busy"
+/* nvidia-smi has to wake the display driver, and the first call after the monitor has
+   been off routinely needs seconds; a budget tighter than that reads as "no GPU here". */
+const GPU_TIMEOUT_MS = 8_000;
+const GPU_RETRY_MIN_MS = SAMPLE_MS; // interval right after the first failure
+const GPU_RETRY_MAX_MS = 60_000; // a persistently sick driver is probed, not hammered
+const GPU_ABSENT_PROBE_MS = 10 * 60_000; // cadence once nothing answers the name at all
+const GPU_ABSENT_AFTER = 3; // ~30 s of ENOENT to hide the row, then re-probe on the slow cadence
+const GPU_LOG_EVERY = 20; // re-print a still-failing probe so the cause survives no restart
 const HISTORY_LEN = 120; // 120 x 5 s = 10 minutes of trend behind the sparkline
 
 const GPU_QUERY = ['--query-gpu=utilization.gpu,memory.used,memory.total,name', '--format=csv,noheader,nounits'];
@@ -48,6 +61,12 @@ interface GpuRow {
   name: string;
 }
 
+/** A probe failure that carries whether the binary itself is missing (the only case
+ *  that justifies hiding the GPU row) rather than merely answering badly. */
+interface GpuProbeError extends ExecFileException {
+  absent?: boolean;
+}
+
 let cpuPct: number | null = null;
 let gpuPct: number | null = null;
 let gpuName: string | null = null;
@@ -55,6 +74,10 @@ let gpuSupported = true;
 let prevCpu: { idle: number; total: number } | null = null;
 let gpuFailures = 0;
 let gpuError: string | null = null;
+let gpuBin = 'nvidia-smi';
+let gpuRetryMs = GPU_RETRY_MIN_MS; // probe interval while failing; resets on a good read
+let gpuNextAt = 0; // next probe due; 0 means the next tick
+let gpuProbing = false; // one probe at a time: a slow one must not stack child processes
 /* Per-source timestamps: one shared "last sample" would let a live CPU counter mask a
    GPU that stopped answering, and the widget would print a stale percentage as if live. */
 let cpuAt: number | null = null;
@@ -85,8 +108,8 @@ function sampleCpu(): void {
   prevCpu = now;
 }
 
-function isStale(at: number | null): boolean {
-  return at == null || Date.now() - at > STALE_MS;
+function isStale(at: number | null, graceMs = 0): boolean {
+  return at == null || Date.now() - at > STALE_MS + graceMs;
 }
 
 function latest(a: number | null, b: number | null): number | null {
@@ -97,6 +120,23 @@ function latest(a: number | null, b: number | null): number | null {
 
 function clampPct(n: number): number {
   return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0;
+}
+
+/** First meaningful line of nvidia-smi output, for error text. */
+function firstLine(text: string): string {
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.length && !line.startsWith('Command failed')) return line;
+  }
+  return '';
+}
+
+/** Why the probe failed, in terms worth reading: driver errors land on stderr, a hung
+ *  probe carries the kill signal, and "Command failed: nvidia-smi" alone explains nothing. */
+function gpuFailureMessage(err: GpuProbeError, stdout: string, stderr: string): string {
+  if (err.code === 'ENOENT') return `${gpuBin} not found`;
+  if (err.killed || err.signal) return `no answer in ${GPU_TIMEOUT_MS} ms${err.signal ? ` (${err.signal})` : ''}`;
+  return firstLine(`${stderr}\n${stdout}`) || String(err.message || err);
 }
 
 /** Parse nvidia-smi's CSV: one "util, memUsed, memTotal, name" row per GPU. */
@@ -115,7 +155,7 @@ export function parseGpuCsv(out: string): GpuRow[] {
 function readGpu(): Promise<GpuRow[]> {
   return new Promise((resolve, reject) => {
     execFile(
-      'nvidia-smi',
+      gpuBin,
       GPU_QUERY,
       {
         timeout: GPU_TIMEOUT_MS,
@@ -123,38 +163,64 @@ function readGpu(): Promise<GpuRow[]> {
         encoding: 'utf8',
         maxBuffer: 1 << 16,
       },
-      (err, stdout) => {
+      (err, stdout, stderr) => {
         if (err) {
-          reject(err);
+          const fail = new Error(gpuFailureMessage(err, stdout, stderr)) as GpuProbeError;
+          fail.absent = err.code === 'ENOENT'; // execFile types `code` as string|number|null
+          reject(fail);
           return;
         }
-        try {
-          resolve(parseGpuCsv(stdout));
-        } catch (e) {
-          reject(e instanceof Error ? e : new Error(String(e)));
+        const rows = parseGpuCsv(stdout);
+        if (rows.length) {
+          resolve(rows);
+          return;
         }
+        // Exit 0 with nothing to read: say what it printed instead (an unusable driver
+        // answers differently from a box with no GPU, and the debug endpoint shows this).
+        reject(new Error(`no GPU row in output: ${firstLine(`${stderr}\n${stdout}`) || 'empty'}`));
       },
     );
   });
 }
 
 async function sampleGpu(): Promise<void> {
-  if (!gpuSupported) return;
   try {
     const rows = await readGpu();
-    if (!rows.length) throw new Error('no gpu rows');
     const busiest = rows.reduce((a, b) => (b.util > a.util ? b : a));
+    if (gpuFailures) console.log(`[system] ${gpuBin} answered again after ${gpuFailures} failed probe(s)`);
     gpuPct = busiest.util;
     gpuName = busiest.name;
     gpuFailures = 0;
     gpuError = null;
+    gpuSupported = true;
+    gpuRetryMs = GPU_RETRY_MIN_MS;
+    gpuNextAt = 0; // a healthy GPU keeps the plain SAMPLE_MS cadence
     gpuAt = Date.now();
   } catch (err) {
-    const msg = (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'nvidia-smi not found' : String((err as Error)?.message ?? err);
-    gpuError = msg;
+    const e = err as GpuProbeError;
+    gpuError = e?.message ?? String(err);
     gpuFailures += 1;
-    if (gpuFailures >= GPU_GIVEUP_AFTER) gpuSupported = false; // stop paying the spawn cost forever
+    // A box without nvidia-smi is decided fast, the way it always was; a box whose
+    // driver is merely sick keeps the doubling ladder, and both keep probing.
+    gpuRetryMs = e?.absent && gpuFailures >= GPU_ABSENT_AFTER ? GPU_ABSENT_PROBE_MS : Math.min(GPU_RETRY_MAX_MS, gpuRetryMs * 2);
+    gpuNextAt = Date.now() + gpuRetryMs;
+    const hidden = Boolean(e?.absent) && gpuFailures >= GPU_ABSENT_AFTER;
+    if (hidden && gpuSupported) {
+      console.warn(`[system] ${gpuBin} not found; hiding the GPU row, re-probing every ${GPU_ABSENT_PROBE_MS / 60_000} min`);
+    } else if (gpuFailures === 1 || gpuFailures % GPU_LOG_EVERY === 0) {
+      console.warn(`[system] ${gpuBin} probe failed (x${gpuFailures}): ${gpuError}; retry in ${Math.round(gpuRetryMs / 1000)}s`);
+    }
+    gpuSupported = !hidden;
   }
+}
+
+/** Start a probe if one is due and none is already in flight. */
+function sampleGpuIfDue(): void {
+  if (gpuProbing || Date.now() < gpuNextAt) return;
+  gpuProbing = true;
+  void sampleGpu().finally(() => {
+    gpuProbing = false;
+  });
 }
 
 function combinedNow(): number | null {
@@ -172,11 +238,13 @@ function tick(): void {
   }
   sampleCpu();
   if (cpuPct != null) cpuAt = Date.now();
-  void sampleGpu();
+  sampleGpuIfDue();
 }
 
-export function startSystemSampler(): void {
+/** `bin` overrides the nvidia-smi name/path; used by the sampler's own checks. */
+export function startSystemSampler(opts?: { bin?: string }): void {
   if (timer) return;
+  if (opts?.bin) gpuBin = opts.bin;
   tick(); // baseline snapshot + first GPU read
   timer = setInterval(tick, SAMPLE_MS);
   timer.unref?.(); // never hold the process open on its own
@@ -190,13 +258,24 @@ export function getSystemLoad(): SystemPayload {
     gpuName: gpuSupported ? gpuName : null,
     gpuSupported,
     sampledAt: latest(cpuAt, gpuAt),
-    stale: isStale(cpuAt) || (gpuSupported && isStale(gpuAt)),
+    // The GPU poll may legitimately be waiting out its own backoff, so grace it by that
+    // interval; otherwise a backed-off probe would dim the whole widget for nothing.
+    stale: isStale(cpuAt) || (gpuSupported && isStale(gpuAt, gpuRetryMs)),
     history: history.slice(),
   };
 }
 
 /** Only for the debug endpoint and tests: why the GPU row went quiet. */
-export function getSystemDebug(): { gpuError: string | null; gpuFailures: number; sampleMs: number; cpuAgeMs: number | null; gpuAgeMs: number | null } {
+export function getSystemDebug(): {
+  gpuError: string | null;
+  gpuFailures: number;
+  gpuBin: string;
+  gpuRetryMs: number;
+  gpuProbing: boolean;
+  sampleMs: number;
+  cpuAgeMs: number | null;
+  gpuAgeMs: number | null;
+} {
   const age = (t: number | null) => (t == null ? null : Date.now() - t);
-  return { gpuError, gpuFailures, sampleMs: SAMPLE_MS, cpuAgeMs: age(cpuAt), gpuAgeMs: age(gpuAt) };
+  return { gpuError, gpuFailures, gpuBin, gpuRetryMs, gpuProbing, sampleMs: SAMPLE_MS, cpuAgeMs: age(cpuAt), gpuAgeMs: age(gpuAt) };
 }
